@@ -6,15 +6,15 @@ x-app: &app
 
 services:
   db:
-    image: postgres:14
+    image: ${POSTGRES_IMAGE:-postgres:18}
     environment:
       POSTGRES_DB: orders
       POSTGRES_PASSWORD: postgres_demo
-      POSTGRES_HOST_AUTH_METHOD: md5
-      POSTGRES_INITDB_ARGS: --auth-host=md5
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
     command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"]
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      - ${PGDATA_VOLUME:-pgdata18}:${PGDATA_MOUNT:-/var/lib/postgresql}
       - ./db/postgresql.conf:/etc/postgresql/postgresql.conf:ro
       - ./db/init.sql:/docker-entrypoint-initdb.d/01-orders.sql:ro
     healthcheck:
@@ -56,3 +56,4 @@ services:
 
 volumes:
   pgdata:
+  pgdata18:

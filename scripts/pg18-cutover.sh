@@ -7,6 +7,8 @@
 #   4. resync the identity sequences on 18 (logical replication does not carry them),
 #   5. drop the subscription, its slot on 14, the publication and the replication role,
 #   6. start api/worker on 18 and check the first insert.
+# Audit invariants (no duplicate created/processed events, orders.status matches
+# the events) are checked on both sides at cutover and on 18 afterwards.
 #
 #   scripts/pg18-cutover.sh
 #
@@ -19,6 +21,16 @@ source scripts/pg18-env.sh
 
 LAG_TIMEOUT=${LAG_TIMEOUT:-120}
 TARGET_API="http://127.0.0.1:$TARGET_API_PORT"
+
+# Print audit totals and invariants for one side; fail if any invariant is violated.
+check_audit() {
+    local label=$1; shift
+    echo "$label:"
+    "$@" -c "$AUDIT_TOTALS_SQL" -c "$AUDIT_CHECK_SQL"
+    local bad
+    bad=$("$@" -Atc "SELECT check_name || '=' || violations FROM ($AUDIT_CHECK_SQL) c WHERE violations > 0")
+    [ -z "$bad" ] || { echo "error: audit check failed on $label: $bad" >&2; exit 1; }
+}
 
 printf '\n== %s ==\n' "Check the subscription"
 [ "$("${PSQL18[@]}" -Atc "SELECT count(*) FROM pg_subscription WHERE subname = '$SUBSCRIPTION' AND subenabled")" = 1 ] \
@@ -71,6 +83,10 @@ paste -d'|' <(echo "$src_counts") <(echo "$dst_counts" | cut -d'|' -f2-) \
     || { echo "error: 14 and 18 differ; subscription left in place (rollback: ${DC14[*]} start api worker)" >&2; exit 1; }
 echo "Counts and highest keys match"
 
+printf '\n== %s ==\n' "Check audit events (no duplicates, status matches events)"
+check_audit "14 at cutover" "${PSQL14[@]}"
+check_audit "18 at cutover" "${PSQL18[@]}"
+
 printf '\n== %s ==\n' "Resync identity sequences on 18"
 seq_report="SELECT schemaname || '.' || sequencename AS sequence, last_value FROM pg_sequences
             WHERE schemaname = 'public' ORDER BY 1"
@@ -102,6 +118,8 @@ docker network disconnect "${TARGET_PROJECT}_default" "$("${DC14[@]}" ps -q db)"
 echo "14 data and volume left intact"
 
 printf '\n== %s ==\n' "Start api/worker on 18"
+[ "$("${PSQL18[@]}" -Atc "SELECT count(*) FROM pg_subscription")" = 0 ] \
+    || { echo "error: a subscription still exists on 18; not starting writers there" >&2; exit 1; }
 "${DC18[@]}" up -d --no-deps api worker
 "${DC18[@]}" exec -T api sh -c 'echo "DATABASE_URL=$DATABASE_URL"' | sed -E 's#(://[^:]+:)[^@]*@#\1***@#'
 for _ in $(seq 1 30); do
@@ -125,8 +143,13 @@ for _ in $(seq 1 30); do
     sleep 1
 done
 "${PSQL18[@]}" -c "SELECT id, status, processed_at FROM orders WHERE id = $order_id" \
-               -c "SELECT id, order_id, event FROM order_audit WHERE order_id = $order_id ORDER BY id"
+               -c "SELECT id AS audit_row_id, order_id, event FROM order_audit WHERE order_id = $order_id ORDER BY id"
 [ "$status" = processed ] || { echo "error: the worker on 18 did not process order $order_id" >&2; exit 1; }
+
+printf '\n== %s ==\n' "Check audit events on 18 after cutover"
+pending=$("${PSQL18[@]}" -Atc "SELECT count(*) FROM orders WHERE status = 'pending'")
+echo "orders still pending on 18: $pending (the 18 worker drains orders left pending on 14)"
+check_audit "18 after cutover" "${PSQL18[@]}"
 
 echo
 echo "Cutover complete: the app now writes to PostgreSQL 18 ($TARGET_PROJECT, $TARGET_API)."

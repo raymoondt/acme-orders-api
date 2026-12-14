@@ -56,12 +56,14 @@ The app keeps serving on 14 during setup and the initial copy. Writes stop only 
 
 ## Cutover
 
-1. `docker compose -p acme-pg14 stop api worker`. api/worker have `restart: on-failure`, and Docker does not restart containers that were stopped explicitly. The script checks that neither service is running and waits until 14 has no `orders_app` sessions. The worker does not handle SIGTERM, so `stop` kills it after 10 s (exit 137). Its open transaction rolls back and the order stays pending, so the 18 worker picks it up.
+1. `docker compose -p acme-pg14 stop api worker`. api/worker have `restart: on-failure`, and Docker does not restart containers that were stopped explicitly. The script checks that neither service is running and waits until 14 has no `orders_app` sessions. The worker does not handle SIGTERM, so `stop` kills it after 10 s (exit 137). Its open transaction rolls back and the order stays pending, so the 18 worker picks it up. A batch cannot be half applied: the worker sets `status = 'processed'` and inserts the `processed` audit rows in one statement and one transaction.
 2. Wait until `pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn) = 0` for slot `orders_sub` on 14 (`LAG_TIMEOUT`, default 120 s). The script also prints `pg_stat_subscription` on 18.
-3. Compare row counts and the highest key of each table. If they differ, the script stops and leaves the subscription in place.
+3. Compare row counts and the highest key of each table. If they differ, the script stops and leaves the subscription in place. On both sides, the script also checks that no order has two `created` or two `processed` events, and that `orders.status = 'processed'` exactly when a `processed` event exists. It stops if any check fails and checks 18 again after the first insert.
 4. On 18, run `setval(pg_get_serial_sequence('public.<t>', 'id'), max(id))` for `customers`, `products`, `orders` and `order_audit`. Logical replication leaves these sequences unset, and the first insert would fail with a duplicate key. The script stops if any sequence is still below `max(id)`.
 5. `ALTER SUBSCRIPTION orders_sub DISABLE; DROP SUBSCRIPTION orders_sub`. This also drops slot `orders_sub` on 14, so WAL stops accumulating there. Any leftover slot is dropped explicitly. Then drop the publication and `orders_repl` on 14, and detach the 14 db from the 18 network.
-6. `docker compose -p acme-pg18 up -d --no-deps api worker`. The 18 project's `DATABASE_URL` points at its own `db`; in a deployment outside Compose this is the step where `DATABASE_URL` changes. Check that `/health` reports 18, that the first `POST /orders` gets `max(id) + 1`, and that the 18 worker processes it.
+6. `docker compose -p acme-pg18 up -d --no-deps api worker`. The script refuses to start them while any subscription exists on 18. A worker on 18 that processed rows while replication was still applying 14's changes would conflict with them. The 18 project's `DATABASE_URL` points at its own `db`; in a deployment outside Compose this is the step where `DATABASE_URL` changes. Check that `/health` reports 18, that the first `POST /orders` gets `max(id) + 1`, and that the 18 worker processes it.
+
+Orders that were still pending on 14 at cutover are replicated as pending, and the 18 worker processes them after step 6. Each one gets its single `processed` event on 18, so audit row ids on 18 jump by about that many rows right after cutover. That is expected and does not mean double processing.
 
 ## Rollback
 

@@ -47,6 +47,26 @@ COUNTS_SQL=$(for t in "${REPLICATED_TABLES[@]}"; do
 done)
 COUNTS_SQL="${COUNTS_SQL% UNION ALL} ORDER BY 1"
 
+# Audit invariants, each expected to be 0: one 'created' and at most one
+# 'processed' event per order, and orders.status = 'processed' exactly when a
+# 'processed' event exists (the worker updates both in one statement).
+AUDIT_CHECK_SQL="SELECT 'duplicate_created' AS check_name, count(*) AS violations FROM (
+        SELECT order_id FROM order_audit WHERE event = 'created' GROUP BY order_id HAVING count(*) > 1) d
+    UNION ALL SELECT 'duplicate_processed', count(*) FROM (
+        SELECT order_id FROM order_audit WHERE event = 'processed' GROUP BY order_id HAVING count(*) > 1) d
+    UNION ALL SELECT 'order_without_created', count(*) FROM orders o
+        WHERE NOT EXISTS (SELECT 1 FROM order_audit a WHERE a.order_id = o.id AND a.event = 'created')
+    UNION ALL SELECT 'processed_without_event', count(*) FROM orders o WHERE o.status = 'processed'
+        AND NOT EXISTS (SELECT 1 FROM order_audit a WHERE a.order_id = o.id AND a.event = 'processed')
+    UNION ALL SELECT 'event_without_processed', count(*) FROM orders o WHERE o.status <> 'processed'
+        AND EXISTS (SELECT 1 FROM order_audit a WHERE a.order_id = o.id AND a.event = 'processed')"
+AUDIT_TOTALS_SQL="SELECT (SELECT count(*) FROM orders) AS orders,
+        (SELECT count(*) FROM orders WHERE status = 'processed') AS orders_processed,
+        count(*) FILTER (WHERE event = 'created') AS created_events,
+        count(*) FILTER (WHERE event = 'processed') AS processed_events,
+        count(*) AS audit_rows
+    FROM order_audit"
+
 # Both lookup functions must pin search_path: replication and 17+ maintenance
 # workers run index expressions with an empty/restricted search_path.
 UNPINNED_LOOKUP_SQL="SELECT 2 - count(*) FILTER (WHERE EXISTS (

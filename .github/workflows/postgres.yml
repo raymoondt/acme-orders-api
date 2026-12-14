@@ -82,8 +82,10 @@ jobs:
         run: |
           env $SRC_ENV docker compose -p acme-pg14 exec -T -e API_BASE_URL=http://127.0.0.1:8000 api python -m pytest -q
           first=$(grep -m1 -o '"id":[0-9]*' /tmp/load18.log | cut -d: -f2); last=$(grep -o '"id":[0-9]*' /tmp/load18.log | tail -1 | cut -d: -f2)
-          env $SRC_ENV docker compose -p acme-pg14 exec -T db psql -X -U postgres -d orders -v ON_ERROR_STOP=1 -Atc \
-            "SELECT CASE WHEN count(*) = $last - $first + 1 THEN 'orders written on 18 present on 14: ' || count(*) ELSE 1/0 || '' END FROM orders WHERE id BETWEEN $first AND $last"
+          present=$(env $SRC_ENV docker compose -p acme-pg14 exec -T db psql -X -U postgres -d orders -v ON_ERROR_STOP=1 -Atc \
+            "SELECT count(*) FROM orders WHERE id BETWEEN $first AND $last AND status = 'processed'")
+          echo "orders written on 18 ($first..$last) present and processed on 14: $present"
+          [ "$present" = $((last - first + 1)) ]
       - name: Show parity captures (14 and 18 at the write freeze)
         if: always()
         run: cat /tmp/parity/pg14.md /tmp/parity/pg18.md || true

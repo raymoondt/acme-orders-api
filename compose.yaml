@@ -1,0 +1,58 @@
+x-app: &app
+  image: acme-orders-app
+  build: .
+  environment:
+    DATABASE_URL: postgresql://orders_app:orders_demo@db:5432/orders
+
+services:
+  db:
+    image: postgres:14
+    environment:
+      POSTGRES_DB: orders
+      POSTGRES_PASSWORD: postgres_demo
+      POSTGRES_HOST_AUTH_METHOD: md5
+      POSTGRES_INITDB_ARGS: --auth-host=md5
+    command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01-orders.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "PGPASSWORD=orders_demo psql -h 127.0.0.1 -U orders_app -d orders -Atqc 'SELECT 1'"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  migrate:
+    <<: *app
+    command: ["python", "-m", "app.migrate"]
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    <<: *app
+    command: ["uvicorn", "app.api:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  worker:
+    <<: *app
+    command: ["python", "-m", "app.worker"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  seed:
+    <<: *app
+    profiles: ["tools"]
+    command: ["python", "-m", "app.seed"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+volumes:
+  pgdata:

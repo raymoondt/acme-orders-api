@@ -46,6 +46,7 @@ def test_migrations_are_owned_by_application_role():
         {"version": "001_orders.sql"},
         {"version": "002_customer_lookup.sql"},
         {"version": "003_lookup_search_path.sql"},
+        {"version": "004_order_audit_pk.sql"},
     ]
 
 

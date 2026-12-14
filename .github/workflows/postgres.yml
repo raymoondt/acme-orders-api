@@ -59,12 +59,31 @@ jobs:
            done) &
       - name: Set up replication
         run: scripts/pg18-replicate-setup.sh
-      - name: Cut over
+      - name: Cut over (with reverse replication 18 -> 14)
         run: |
-          PARITY_DIR=/tmp/parity scripts/pg18-cutover.sh
+          REVERSE_REPLICATION=1 PARITY_DIR=/tmp/parity scripts/pg18-cutover.sh
           echo "orders created on 14 by the load: $(grep -c '"status":"pending"' /tmp/load.log || true)"
       - name: Run integration tests against 18
         run: docker compose -p acme-pg18 exec -T -e API_BASE_URL=http://127.0.0.1:8000 api python -m pytest -q
+      - name: Write to 18 after cutover
+        run: |
+          for i in $(seq 1 100); do
+            curl -fsS -X POST http://127.0.0.1:8001/orders -H 'Content-Type: application/json' \
+              -d "{\"customer_email\":\"customer$((i % 120 + 1))@example.test\",\"items\":[{\"product_id\":$((i % 6 + 1)),\"quantity\":1}]}" \
+              >> /tmp/load18.log
+            echo >> /tmp/load18.log
+          done
+          echo "orders created on 18: $(grep -c '"status":"pending"' /tmp/load18.log)"
+          sleep 3
+          REVERSE=1 scripts/pg18-replication-status.sh
+      - name: Roll back to the 14 volume
+        run: scripts/pg18-rollback.sh
+      - name: Run integration tests against 14 after rollback
+        run: |
+          env $SRC_ENV docker compose -p acme-pg14 exec -T -e API_BASE_URL=http://127.0.0.1:8000 api python -m pytest -q
+          first=$(grep -m1 -o '"id":[0-9]*' /tmp/load18.log | cut -d: -f2); last=$(grep -o '"id":[0-9]*' /tmp/load18.log | tail -1 | cut -d: -f2)
+          env $SRC_ENV docker compose -p acme-pg14 exec -T db psql -X -U postgres -d orders -v ON_ERROR_STOP=1 -Atc \
+            "SELECT CASE WHEN count(*) = $last - $first + 1 THEN 'orders written on 18 present on 14: ' || count(*) ELSE 1/0 || '' END FROM orders WHERE id BETWEEN $first AND $last"
       - name: Show parity captures (14 and 18 at the write freeze)
         if: always()
         run: cat /tmp/parity/pg14.md /tmp/parity/pg18.md || true

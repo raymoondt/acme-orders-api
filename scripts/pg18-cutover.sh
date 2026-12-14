@@ -21,6 +21,10 @@
 # higher on 18. The capture runs inside the write freeze; its duration is
 # printed separately.
 #
+# REVERSE_REPLICATION=1 runs scripts/pg18-reverse-setup.sh after step 5, before
+# step 6, so 18 -> 14 replication keeps 14 current and scripts/pg18-rollback.sh
+# can move writes back after cutover. Its duration is printed separately.
+#
 # The 14 volume and its data stay intact. Until step 6, rolling back is
 # `docker compose -p <source project> start api worker` (see docs/pg18-logical-replication.md).
 # LAG_TIMEOUT (seconds, default 120) can be overridden.
@@ -31,7 +35,9 @@ source scripts/pg18-env.sh
 LAG_TIMEOUT=${LAG_TIMEOUT:-120}
 TARGET_API="http://127.0.0.1:$TARGET_API_PORT"
 PARITY_DIR=${PARITY_DIR:-}
+REVERSE_REPLICATION=${REVERSE_REPLICATION:-0}
 capture_seconds=0
+reverse_seconds=0
 
 # Print audit totals and invariants for one side; fail if any invariant is violated.
 check_audit() {
@@ -183,6 +189,12 @@ if [ -n "$PARITY_DIR" ]; then
     echo "parity capture took ${capture_seconds}s (inside the write freeze)"
 fi
 
+if [ "$REVERSE_REPLICATION" = 1 ]; then
+    reverse_start=$SECONDS
+    scripts/pg18-reverse-setup.sh
+    reverse_seconds=$((SECONDS - reverse_start))
+fi
+
 printf '\n== %s ==\n' "Start api/worker on 18"
 [ "$("${PSQL18[@]}" -Atc "SELECT count(*) FROM pg_subscription")" = 0 ] \
     || { echo "error: a subscription still exists on 18; not starting writers there" >&2; exit 1; }
@@ -218,9 +230,10 @@ done
 echo "order_audit ids for order $order_id are above the copied max ($audit_max)"
 
 printf '\n== %s ==\n' "Write freeze"
-awk -v s="$freeze_start" -v e="$freeze_end" -v c="$capture_seconds" 'BEGIN {
+awk -v s="$freeze_start" -v e="$freeze_end" -v c="$capture_seconds" -v r="$reverse_seconds" 'BEGIN {
     printf "writes stopped on 14 -> first write on 18: %.1f s\n", e - s
-    if (c > 0) printf "of which parity capture: %d s; without it: %.1f s\n", c, e - s - c }'
+    if (c > 0) printf "of which parity capture: %d s; without it: %.1f s\n", c, e - s - c
+    if (r > 0) printf "of which reverse replication setup: %d s\n", r }'
 
 printf '\n== %s ==\n' "Product search parity (same SQL as GET /products)"
 src_search=$("${PSQL14[@]}" -At -c "$SEARCH_SQL")
@@ -241,3 +254,6 @@ check_audit "18 after cutover" "${PSQL18[@]}"
 echo
 echo "Cutover complete: the app now writes to PostgreSQL 18 ($TARGET_PROJECT, $TARGET_API)."
 echo "The 14 stack ($SOURCE_PROJECT) keeps its db and volume; its api/worker stay stopped."
+if [ "$REVERSE_REPLICATION" = 1 ]; then
+    echo "Reverse replication 18 -> 14 is active ($REV_SUBSCRIPTION on 14); roll back with scripts/pg18-rollback.sh."
+fi

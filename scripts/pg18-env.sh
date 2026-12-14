@@ -16,6 +16,12 @@ SUBSCRIPTION=orders_sub
 REPL_ROLE=orders_repl
 # Name the 18 server uses to reach the 14 server on the target project's network.
 PUBLISHER_HOST=pg14-publisher
+# Reverse replication 18 -> 14 (rollback path after cutover): publication on 18,
+# subscription on 14, and the name the 14 server uses to reach the 18 server on
+# the source project's network.
+REV_PUBLICATION=orders_rev_pub
+REV_SUBSCRIPTION=orders_rev_sub
+REV_PUBLISHER_HOST=pg18-publisher
 
 REPLICATED_TABLES=(customers products orders order_items order_audit)
 IDENTITY_TABLES=(customers products orders order_audit)
@@ -39,6 +45,10 @@ TABLE_LIST=${TABLE_LIST%, }
 LAG_SQL="SELECT slot_name, active, pg_current_wal_lsn() AS current_lsn, confirmed_flush_lsn,
                 pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn) AS lag_bytes
          FROM pg_replication_slots WHERE slot_name = '$SUBSCRIPTION'"
+# Same on 18 for the reverse slot (WAL written on 18 that 14 has not confirmed).
+REV_LAG_SQL="SELECT slot_name, active, pg_current_wal_lsn() AS current_lsn, confirmed_flush_lsn,
+                pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn) AS lag_bytes
+         FROM pg_replication_slots WHERE slot_name = '$REV_SUBSCRIPTION'"
 
 # Row count and highest key per replicated table, comparable across both sides.
 COUNTS_SQL=$(for t in "${REPLICATED_TABLES[@]}"; do

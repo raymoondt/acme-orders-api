@@ -261,6 +261,8 @@ Plan of the new query on both versions: `Sort (revenue_cents DESC, region, sku) 
 
 `db/report-baseline.sql` still matches the new statement (it filters on the join and `make_interval` text), and the integration suite passed against both stacks with the new query (`3 passed`).
 
+CI on this change (integration on 14 and 18, logical replication 14 → 18): [run 49251061329](https://github.com/raymoondt/acme-orders-api/actions/runs/49251061329), all checks green.
+
 ## Alternatives considered
 
 - **`enable_presorted_aggregate = off`** also removes the gap (4.6–5.0 ms on 18). It is a global planner switch that affects every query using `ORDER BY`/`DISTINCT` aggregates, and 14 rejects the parameter, so it cannot go into the shared `db/postgresql.conf` as is. A per-role setting on 18 would work but keeps the slower sort-based plan on both versions.

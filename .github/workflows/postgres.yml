@@ -1,0 +1,38 @@
+name: Postgres integration
+
+on: [push, pull_request]
+
+jobs:
+  integration:
+    name: integration (${{ matrix.POSTGRES_IMAGE }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        POSTGRES_IMAGE: [postgres:14, postgres:18]
+        include:
+          - POSTGRES_IMAGE: postgres:14
+            PGDATA_VOLUME: pgdata
+            PGDATA_MOUNT: /var/lib/postgresql/data
+          - POSTGRES_IMAGE: postgres:18
+            PGDATA_VOLUME: pgdata18
+            PGDATA_MOUNT: /var/lib/postgresql
+    env:
+      POSTGRES_IMAGE: ${{ matrix.POSTGRES_IMAGE }}
+      PGDATA_VOLUME: ${{ matrix.PGDATA_VOLUME }}
+      PGDATA_MOUNT: ${{ matrix.PGDATA_MOUNT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start stack
+        run: docker compose up -d --build
+      - name: Seed database
+        run: docker compose run --rm seed
+      - name: Run integration tests
+        run: docker compose exec -T -e API_BASE_URL=http://127.0.0.1:8000 api python -m pytest -q
+      - name: Show logs on failure
+        if: failure()
+        run: docker compose logs --no-color
+      - name: Stop stack
+        if: always()
+        run: docker compose down -v

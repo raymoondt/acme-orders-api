@@ -3,9 +3,20 @@
 # per-table sync state, subscription workers and publisher-side lag.
 #
 #   scripts/pg18-replication-status.sh
+#   REVERSE=1 scripts/pg18-replication-status.sh   # 18 -> 14 after a REVERSE_REPLICATION=1 cutover
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/pg18-env.sh
+
+if [ "${REVERSE:-0}" = 1 ]; then
+    echo "== 14 subscriber: pg_stat_subscription ($REV_SUBSCRIPTION, 18 -> 14) =="
+    "${PSQL14[@]}" -c "SELECT subname, pid IS NOT NULL AS worker_running, received_lsn, latest_end_lsn,
+                               last_msg_receipt_time
+                        FROM pg_stat_subscription WHERE subname = '$REV_SUBSCRIPTION'"
+    echo "== 18 publisher: replication slot lag =="
+    "${PSQL18[@]}" -c "$REV_LAG_SQL"
+    exit 0
+fi
 
 echo "== 18 subscriber: table sync state (r = ready, d = copying, s/f = finishing) =="
 "${PSQL18[@]}" -c "SELECT srrelid::regclass AS table_name, srsubstate AS state, srsublsn AS lsn

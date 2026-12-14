@@ -70,7 +70,7 @@ Orders that were still pending on 14 at cutover are replicated as pending, and t
 ## Rollback
 
 - **Before step 6:** nothing has been written to 18 by the app. Run `docker compose -p acme-pg14 start api worker` and 14 carries on. The 14 volume and data are never modified, apart from the publication, slot and role, which the cutover removes. To start again, `docker compose -p acme-pg18 down -v` and rerun setup.
-- **After step 6:** 18 has writes that 14 does not. Rolling back needs reverse replication: create a publication on 18 and a subscription on 14 with `copy_data = false`, then resync 14's sequences the same way. Set this up **before** opening writes on 18 if fast rollback matters. It is not scripted here. Keeping the old `orders_sub` slot on 14 does not help, because it replicates 14 → 18 only, so the cutover drops it.
+- **After step 6:** 18 has writes that 14 does not. Run the cutover with `REVERSE_REPLICATION=1`: before starting the 18 writers it runs `scripts/pg18-reverse-setup.sh` (publication `orders_rev_pub` on 18, subscription `orders_rev_sub` on 14 with `copy_data = false`), so 14 stays current. `scripts/pg18-rollback.sh` then moves writes back to the 14 volume. The procedure, constraints and rehearsal are in [pg18-upgrade-runbook.md](pg18-upgrade-runbook.md#rollback). Keeping the old `orders_sub` slot on 14 does not help, because it replicates 14 → 18 only, so the cutover drops it.
 
 ## Evidence
 

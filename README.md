@@ -1,8 +1,8 @@
 # Acme Orders API
 
-A disposable local orders workload on **PostgreSQL 14**, built to rehearse an upgrade to PostgreSQL 18. Docker Compose runs the database, a one-shot SQL migration as the application role, the API, and a worker that processes pending orders and records audit events.
+A disposable local orders workload on **PostgreSQL 18**, built to rehearse an upgrade from the original PostgreSQL 14 baseline. Docker Compose runs the database, a one-shot SQL migration as the application role, the API, and a worker that processes pending orders and records audit events.
 
-## Start on PostgreSQL 14
+## Start on PostgreSQL 18
 
 With Docker and the Compose plugin installed:
 
@@ -11,6 +11,19 @@ docker compose up -d --build
 docker compose run --rm seed
 docker compose ps -a
 ```
+
+The database runs `postgres:18` with SCRAM-SHA-256 password authentication. Following the official image's 18 layout, the `pgdata18` volume is mounted at `/var/lib/postgresql` and the cluster lives in `/var/lib/postgresql/18/docker`.
+
+### Run the PostgreSQL 14 baseline
+
+The 14 baseline keeps its original `pgdata` volume and data path. Set all three variables together:
+
+```sh
+export POSTGRES_IMAGE=postgres:14 PGDATA_VOLUME=pgdata PGDATA_MOUNT=/var/lib/postgresql/data
+docker compose up -d --build
+```
+
+`unset POSTGRES_IMAGE PGDATA_VOLUME PGDATA_MOUNT` returns to 18. The two versions never share a volume: the 18 image refuses to start if it finds the 14 cluster, and `docker compose down` between versions keeps both volumes. A `pgdata` volume created before this change still uses MD5 verifiers and HBA rules; it is not re-initialized.
 
 The seed command creates 120 synthetic customers, six products and 2,400 orders spread across the last 45 days. Running it again reuses customers and products but adds new orders; pass `--orders N` by running `docker compose run --rm seed python -m app.seed --orders N`. Credentials are disposable local demo values, the database has no published host port, and the API binds to localhost (`API_PORT=8001` overrides the default).
 

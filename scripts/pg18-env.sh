@@ -47,6 +47,25 @@ COUNTS_SQL=$(for t in "${REPLICATED_TABLES[@]}"; do
 done)
 COUNTS_SQL="${COUNTS_SQL% UNION ALL} ORDER BY 1"
 
+# Per-table checksum of every row rendered as text, in a session pinned to the
+# same TimeZone/DateStyle as scripts/capture-baseline.sh. Run with psql -At
+# after SET_CHECKSUM_SESSION.
+SET_CHECKSUM_SESSION="SET TimeZone = 'UTC'; SET DateStyle = 'ISO, YMD'; SET IntervalStyle = 'postgres'; SET extra_float_digits = 1;"
+CHECKSUM_SQL="SELECT 'customers' AS table_name, md5(string_agg(t::text, ',' ORDER BY id)) AS checksum FROM public.customers t
+    UNION ALL SELECT 'order_audit', md5(string_agg(t::text, ',' ORDER BY id)) FROM public.order_audit t
+    UNION ALL SELECT 'order_items', md5(string_agg(t::text, ',' ORDER BY order_id, product_id)) FROM public.order_items t
+    UNION ALL SELECT 'orders', md5(string_agg(t::text, ',' ORDER BY id)) FROM public.orders t
+    UNION ALL SELECT 'products', md5(string_agg(t::text, ',' ORDER BY id)) FROM public.products t"
+
+# Product searches compared between 14 and 18 (same SQL as GET /products).
+SEARCH_TERMS=("ceramic travel mug" "canvas tote" "notebook" "fountain pen" "desk lamp" "cork tray" "mug")
+SEARCH_SQL=$(for q in "${SEARCH_TERMS[@]}"; do
+    printf "SELECT '%s' AS q, string_agg(id || ':' || sku || ':' || round(sim::numeric, 6), ' ' ORDER BY sim DESC, id) AS results
+    FROM (SELECT id, sku, similarity(name, '%s') AS sim FROM public.products WHERE name %% '%s'
+          ORDER BY similarity(name, '%s') DESC, id LIMIT 20) r UNION ALL\n" "$q" "$q" "$q" "$q"
+done)
+SEARCH_SQL="${SEARCH_SQL% UNION ALL}"
+
 # Audit invariants, each expected to be 0: one 'created' and at most one
 # 'processed' event per order, and orders.status = 'processed' exactly when a
 # 'processed' event exists (the worker updates both in one statement).

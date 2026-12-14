@@ -8,12 +8,19 @@
 #
 # Honours COMPOSE_PROJECT_NAME / API_PORT like docker compose does.
 # REPORT_DAYS (default 45) and WARMUP_CALLS (default 5) follow the README.
+# WAIT_FOR_WORKER=0 captures a frozen database as is (pending orders allowed),
+# e.g. a source whose api/worker were stopped at cutover.
+# REPORT_VIA=app makes the warm-up calls without a running API: a one-off api
+# container calls app.reporting.sales_by_region, one connection per call, the
+# same SQL and driver the API uses.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
 REPORT_DAYS=${REPORT_DAYS:-45}
 WARMUP_CALLS=${WARMUP_CALLS:-5}
+WAIT_FOR_WORKER=${WAIT_FOR_WORKER:-1}
+REPORT_VIA=${REPORT_VIA:-api}
 API_BASE_URL=${API_BASE_URL:-http://127.0.0.1:${API_PORT:-8000}}
 
 psql_admin() {
@@ -31,10 +38,10 @@ section() {
 # so the checksums describe a quiescent dataset.
 for _ in $(seq 1 120); do
     pending=$(psql_admin -Atc "SELECT count(*) FROM orders WHERE status = 'pending'")
-    [ "$pending" = 0 ] && break
+    [ "$pending" = 0 ] || [ "$WAIT_FOR_WORKER" = 0 ] && break
     sleep 1
 done
-if [ "$pending" != 0 ]; then
+if [ "$pending" != 0 ] && [ "$WAIT_FOR_WORKER" != 0 ]; then
     echo "error: $pending orders still pending; is the worker running?" >&2
     exit 1
 fi
@@ -74,7 +81,8 @@ SELECT tbl AS table_name, s.sequencename, s.last_value,
        coalesce(s.last_value + s.increment_by, s.start_value) AS next_value, m.max_id
 FROM (VALUES ('customers', pg_get_serial_sequence('customers', 'id'), (SELECT max(id) FROM customers)),
              ('products', pg_get_serial_sequence('products', 'id'), (SELECT max(id) FROM products)),
-             ('orders', pg_get_serial_sequence('orders', 'id'), (SELECT max(id) FROM orders))) m(tbl, seq, max_id)
+             ('orders', pg_get_serial_sequence('orders', 'id'), (SELECT max(id) FROM orders)),
+             ('order_audit', pg_get_serial_sequence('order_audit', 'id'), (SELECT max(id) FROM order_audit))) m(tbl, seq, max_id)
 JOIN pg_sequences s ON format('%I.%I', s.schemaname, s.sequencename) = m.seq
 ORDER BY tbl;
 SQL
@@ -100,19 +108,26 @@ trap 'rm -f "$report_json"' EXIT
 
 # Reset statement stats so calls/rows reflect exactly the warm-up calls.
 psql_admin -Atc "SELECT pg_stat_statements_reset()" >/dev/null
-for _ in $(seq 1 "$WARMUP_CALLS"); do
-    curl -fsS "$API_BASE_URL/reports/sales?days=$REPORT_DAYS" -o "$report_json"
-done
-
-# 17+ renamed blk_read_time/blk_write_time; alias the shared-buffer columns so
-# the output keeps the same shape (see docs/upgrade-traps.md).
-version_num=$(psql_admin -Atc "SHOW server_version_num")
-report_sql=$(cat db/report-baseline.sql)
-if [ "$version_num" -ge 170000 ]; then
-    report_sql=$(sed -E 's/\bblk_(read|write)_time\b/shared_blk_\1_time AS blk_\1_time/g' <<<"$report_sql")
+if [ "$REPORT_VIA" = app ]; then
+    docker compose run --rm --no-deps -T api python -c "
+import json
+from app.db import connect
+from app.reporting import sales_by_region
+for _ in range($WARMUP_CALLS):
+    with connect() as conn:
+        rows = sales_by_region(conn, $REPORT_DAYS)
+print(json.dumps(rows, default=str))" >"$report_json"
+else
+    for _ in $(seq 1 "$WARMUP_CALLS"); do
+        curl -fsS "$API_BASE_URL/reports/sales?days=$REPORT_DAYS" -o "$report_json"
+    done
 fi
+
+# db/report-baseline.sql reads blk_*_time on 14 and shared_blk_*_time on 17+
+# under the same column names (see docs/upgrade-traps.md).
 {
-    echo "seed: $(psql_admin -Atc "SELECT count(*) FROM orders") orders; report window: $REPORT_DAYS days; warm-up calls: $WARMUP_CALLS"
+    echo "seed: $(psql_admin -Atc "SELECT count(*) FROM orders") orders; report window: $REPORT_DAYS days; warm-up calls: $WARMUP_CALLS (via $REPORT_VIA)"
     echo "result groups per call: $(python3 -c 'import json,sys; print(len(json.load(sys.stdin)))' <"$report_json")"
-    psql_admin -x <<<"$report_sql"
+    echo "result checksum: $(python3 -c 'import hashlib,json,sys; print(hashlib.md5(json.dumps(json.load(sys.stdin), sort_keys=True).encode()).hexdigest())' <"$report_json")"
+    psql_admin -x <db/report-baseline.sql
 } | section "Sales report (pg_stat_statements via db/report-baseline.sql)"

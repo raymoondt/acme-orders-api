@@ -18,7 +18,7 @@ The script:
 - computes checksums as `md5(string_agg(t::text, ',' ORDER BY <pk>))` in a session pinned to `TimeZone = 'UTC'`, `DateStyle = 'ISO, YMD'`, so row text renders identically on both servers (`order_audit` has no primary key and is ordered by all of its columns);
 - reads identity sequences from `pg_sequences` (no `nextval()`, nothing is consumed);
 - reads the `orders_app` verifier type with `left(rolpassword, 3)` as `postgres`; the hash is never printed;
-- resets `pg_stat_statements`, makes `WARMUP_CALLS` (5) calls to `/reports/sales?days=REPORT_DAYS` (45), then runs `db/report-baseline.sql`. On 17+ it substitutes `shared_blk_read_time` / `shared_blk_write_time` (aliased to the old names) for the removed `blk_read_time` / `blk_write_time`.
+- resets `pg_stat_statements`, makes `WARMUP_CALLS` (5) calls to `/reports/sales?days=REPORT_DAYS` (45), then runs `db/report-baseline.sql`. On 17+ `db/report-baseline.sql` reads `shared_blk_read_time` / `shared_blk_write_time` under the old names `blk_read_time` / `blk_write_time` (the original capture script rewrote the query instead; that rewrite was dropped when this was merged with the version-aware query).
 
 ## Rerunning on 18
 

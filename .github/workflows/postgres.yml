@@ -61,10 +61,13 @@ jobs:
         run: scripts/pg18-replicate-setup.sh
       - name: Cut over
         run: |
-          scripts/pg18-cutover.sh
+          PARITY_DIR=/tmp/parity scripts/pg18-cutover.sh
           echo "orders created on 14 by the load: $(grep -c '"status":"pending"' /tmp/load.log || true)"
       - name: Run integration tests against 18
         run: docker compose -p acme-pg18 exec -T -e API_BASE_URL=http://127.0.0.1:8000 api python -m pytest -q
+      - name: Show parity captures (14 and 18 at the write freeze)
+        if: always()
+        run: cat /tmp/parity/pg14.md /tmp/parity/pg18.md || true
       - name: Show logs on failure
         if: failure()
         run: |

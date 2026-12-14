@@ -6,7 +6,7 @@ Plan step s4.1. The 14 stack is the publisher, a fresh 18 stack is the subscribe
 | --- | --- |
 | `pg18-replicate-setup.sh` | Checks the 14 source, prepares it (`pg_trgm` update, replication role, publication), starts the 18 db, creates its schema with `app.migrate`, checks roles/HBA/extensions/ACL, creates the subscription and waits for the initial copy. |
 | `pg18-replication-status.sh` | Shows table sync states, subscription workers and publisher-side lag. Run it at any time while replication is active. |
-| `pg18-cutover.sh` | Stops writes on 14, waits for zero lag, compares counts, resyncs sequences on 18, drops the subscription/slot/publication/role, starts api/worker on 18 and checks the first insert. |
+| `pg18-cutover.sh` | Stops writes on 14, waits for zero lag, compares counts, keys and per-table checksums, resyncs sequences on 18, drops the subscription/slot/publication/role, REINDEXes `customers_lookup_key_idx` on 18, starts api/worker on 18, checks the first insert and product search parity, and prints the write-freeze time. With `PARITY_DIR` it also runs `scripts/capture-baseline.sh` on both sides while writes are frozen. |
 
 ## Layout
 
@@ -28,6 +28,7 @@ POSTGRES_IMAGE=postgres:14 PGDATA_VOLUME=pgdata PGDATA_MOUNT=/var/lib/postgresql
 scripts/pg18-replicate-setup.sh        # 18 target up, initial copy done, changes streaming
 scripts/pg18-replication-status.sh     # optional: watch lag
 scripts/pg18-cutover.sh                # writes move to 18 on port 8001
+# PARITY_DIR=/tmp/parity scripts/pg18-cutover.sh   # same, plus capture-baseline.sh on 14 and 18 at the freeze
 
 docker compose -p acme-pg18 exec -T -e API_BASE_URL=http://127.0.0.1:8000 api python -m pytest -q
 ```
@@ -58,10 +59,11 @@ The app keeps serving on 14 during setup and the initial copy. Writes stop only 
 
 1. `docker compose -p acme-pg14 stop api worker`. api/worker have `restart: on-failure`, and Docker does not restart containers that were stopped explicitly. The script checks that neither service is running and waits until 14 has no `orders_app` sessions. The worker does not handle SIGTERM, so `stop` kills it after 10 s (exit 137). Its open transaction rolls back and the order stays pending, so the 18 worker picks it up. A batch cannot be half applied: the worker sets `status = 'processed'` and inserts the `processed` audit rows in one statement and one transaction.
 2. Wait until `pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn) = 0` for slot `orders_sub` on 14 (`LAG_TIMEOUT`, default 120 s). The script also prints `pg_stat_subscription` on 18.
-3. Compare row counts and the highest key of each table. If they differ, the script stops and leaves the subscription in place. On both sides, the script also checks that no order has two `created` or two `processed` events, and that `orders.status = 'processed'` exactly when a `processed` event exists. It stops if any check fails and checks 18 again after the first insert.
+3. Compare row counts, the highest key and an md5 checksum of every row (same session settings as `scripts/capture-baseline.sh`) for each table. If they differ, the script stops and leaves the subscription in place. On both sides, the script also checks that no order has two `created` or two `processed` events, and that `orders.status = 'processed'` exactly when a `processed` event exists. It stops if any check fails and checks 18 again after the first insert.
 4. On 18, run `setval(pg_get_serial_sequence('public.<t>', 'id'), max(id))` for `customers`, `products`, `orders` and `order_audit`. Logical replication leaves these sequences unset, and the first insert would fail with a duplicate key. The script stops if any sequence is still below `max(id)`.
-5. `ALTER SUBSCRIPTION orders_sub DISABLE; DROP SUBSCRIPTION orders_sub`. This also drops slot `orders_sub` on 14, so WAL stops accumulating there. Any leftover slot is dropped explicitly. Then drop the publication and `orders_repl` on 14, and detach the 14 db from the 18 network.
-6. `docker compose -p acme-pg18 up -d --no-deps api worker`. The script refuses to start them while any subscription exists on 18. A worker on 18 that processed rows while replication was still applying 14's changes would conflict with them. The 18 project's `DATABASE_URL` points at its own `db`; in a deployment outside Compose this is the step where `DATABASE_URL` changes. Check that `/health` reports 18, that the first `POST /orders` gets `max(id) + 1`, and that the 18 worker processes it.
+5. `ALTER SUBSCRIPTION orders_sub DISABLE; DROP SUBSCRIPTION orders_sub`. This also drops slot `orders_sub` on 14, so WAL stops accumulating there. Any leftover slot is dropped explicitly. Then drop the publication and `orders_repl` on 14, and detach the 14 db from the 18 network. Run `REINDEX INDEX public.customers_lookup_key_idx` on 18; it fails on 17+ if the lookup functions lose their pinned `search_path`.
+   With `PARITY_DIR` set, run `scripts/capture-baseline.sh` on both sides here (`WAIT_FOR_WORKER=0`, `REPORT_VIA=app`), require identical row counts, checksums and sales report results, and print the report statistics after the 5 warm-up calls side by side, marking every metric that is higher on 18 as `REGRESSION`. This runs inside the write freeze and its duration is printed.
+6. `docker compose -p acme-pg18 up -d --no-deps api worker`. The script refuses to start them while any subscription exists on 18. A worker on 18 that processed rows while replication was still applying 14's changes would conflict with them. The 18 project's `DATABASE_URL` points at its own `db`; in a deployment outside Compose this is the step where `DATABASE_URL` changes. Check that `/health` reports 18, that the first `POST /orders` gets `max(id) + 1` and its `order_audit` rows get ids above the copied maximum, and that the 18 worker processes it. The write freeze is timed from the `stop` on 14 to that first write on 18. Then compare product search (the `GET /products` SQL for a fixed set of terms) on 14 and 18, and the 18 API against it.
 
 Orders that were still pending on 14 at cutover are replicated as pending, and the 18 worker processes them after step 6. Each one gets its single `processed` event on 18, so audit row ids on 18 jump by about that many rows right after cutover. That is expected and does not mean double processing.
 
@@ -72,4 +74,4 @@ Orders that were still pending on 14 at cutover are replicated as pending, and t
 
 ## Evidence
 
-The commands and output of one local end-to-end run are in the PR that added these scripts. The run covers a seeded 14 → fresh 18 with writes during the initial copy, plus the integration suite on 18 afterwards. CI repeats the run in the `logical-replication` job. The full parity rehearsal is step s4.2.
+The commands and output of one local end-to-end run are in the PR that added these scripts. The run covers a seeded 14 → fresh 18 with writes during the initial copy, plus the integration suite on 18 afterwards. CI repeats the run in the `logical-replication` job. The full parity rehearsal (step s4.2) is in [pg18-rehearsal.md](pg18-rehearsal.md).

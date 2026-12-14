@@ -3,14 +3,23 @@
 # by scripts/pg18-replicate-setup.sh:
 #   1. stop api/worker on 14 and confirm no application sessions remain,
 #   2. wait until the subscriber has confirmed all 14 WAL (lag 0),
-#   3. compare row counts and highest keys,
+#   3. compare row counts, highest keys and per-table checksums,
 #   4. resync the identity sequences on 18 (logical replication does not carry them),
 #   5. drop the subscription, its slot on 14, the publication and the replication role,
-#   6. start api/worker on 18 and check the first insert.
+#      and REINDEX customers_lookup_key_idx on 18,
+#   6. start api/worker on 18, check the first insert and product search parity.
 # Audit invariants (no duplicate created/processed events, orders.status matches
-# the events) are checked on both sides at cutover and on 18 afterwards.
+# the events) are checked on both sides at cutover and on 18 afterwards. The
+# write freeze (14 writers stopped -> first write on 18) is timed.
 #
 #   scripts/pg18-cutover.sh
+#
+# PARITY_DIR=<dir> also runs scripts/capture-baseline.sh on both sides while
+# writes are frozen (after step 5, before step 6), writes pg14.md and pg18.md
+# there, requires identical row counts, checksums and report results, and prints
+# the sales report statistics side by side, flagging every metric that is
+# higher on 18. The capture runs inside the write freeze; its duration is
+# printed separately.
 #
 # The 14 volume and its data stay intact. Until step 6, rolling back is
 # `docker compose -p <source project> start api worker` (see docs/pg18-logical-replication.md).
@@ -21,6 +30,8 @@ source scripts/pg18-env.sh
 
 LAG_TIMEOUT=${LAG_TIMEOUT:-120}
 TARGET_API="http://127.0.0.1:$TARGET_API_PORT"
+PARITY_DIR=${PARITY_DIR:-}
+capture_seconds=0
 
 # Print audit totals and invariants for one side; fail if any invariant is violated.
 check_audit() {
@@ -41,6 +52,8 @@ not_ready=$("${PSQL18[@]}" -Atc "SELECT count(*) FROM pg_subscription_rel r JOIN
 echo "Subscription $SUBSCRIPTION enabled, all tables ready"
 
 printf '\n== %s ==\n' "Stop writes on 14 (api, worker)"
+freeze_start=$(date +%s.%N)
+echo "write freeze starts at $(date -u -d "@$freeze_start" +%H:%M:%S.%3N)"
 "${DC14[@]}" stop api worker
 running=$("${DC14[@]}" ps --status running --services | grep -xE 'api|worker' || true)
 [ -z "$running" ] || { echo "error: still running on 14: $running" >&2; exit 1; }
@@ -69,6 +82,7 @@ while :; do
     fi
     sleep 1
 done
+echo "lag reached 0 at $(date -u +%H:%M:%S.%3N)"
 "${PSQL14[@]}" -c "$LAG_SQL"
 "${PSQL18[@]}" -c "SELECT subname, worker_type, received_lsn, latest_end_lsn, latest_end_time
                    FROM pg_stat_subscription WHERE subname = '$SUBSCRIPTION'"
@@ -82,6 +96,16 @@ paste -d'|' <(echo "$src_counts") <(echo "$dst_counts" | cut -d'|' -f2-) \
 [ "$src_counts" = "$dst_counts" ] \
     || { echo "error: 14 and 18 differ; subscription left in place (rollback: ${DC14[*]} start api worker)" >&2; exit 1; }
 echo "Counts and highest keys match"
+
+printf '\n== %s ==\n' "Compare per-table checksums"
+src_sums=$("${PSQL14[@]}" -At -c "$SET_CHECKSUM_SESSION" -c "$CHECKSUM_SQL ORDER BY 1")
+dst_sums=$("${PSQL18[@]}" -At -c "$SET_CHECKSUM_SESSION" -c "$CHECKSUM_SQL ORDER BY 1")
+paste -d'|' <(echo "$src_sums") <(echo "$dst_sums" | cut -d'|' -f2) \
+    | awk -F'|' 'BEGIN { printf "%-12s %-32s %-32s\n", "table", "14 checksum", "18 checksum" }
+                 { printf "%-12s %-32s %-32s %s\n", $1, $2, $3, ($2 == $3 ? "" : "DIFFERS") }'
+[ "$src_sums" = "$dst_sums" ] \
+    || { echo "error: checksums differ; subscription left in place (rollback: ${DC14[*]} start api worker)" >&2; exit 1; }
+echo "Checksums match"
 
 printf '\n== %s ==\n' "Check audit events (no duplicates, status matches events)"
 check_audit "14 at cutover" "${PSQL14[@]}"
@@ -117,6 +141,48 @@ SQL
 docker network disconnect "${TARGET_PROJECT}_default" "$("${DC14[@]}" ps -q db)" 2>/dev/null || true
 echo "14 data and volume left intact"
 
+printf '\n== %s ==\n' "REINDEX the expression index on 18"
+"${PSQL18[@]}" -c "REINDEX INDEX public.customers_lookup_key_idx" \
+               -c "SELECT indexrelid::regclass AS index, indisvalid, indisready FROM pg_index
+                   WHERE indexrelid = 'public.customers_lookup_key_idx'::regclass"
+echo "REINDEX INDEX public.customers_lookup_key_idx succeeded on 18"
+
+if [ -n "$PARITY_DIR" ]; then
+    printf '\n== %s ==\n' "Parity capture while writes are frozen ($PARITY_DIR)"
+    mkdir -p "$PARITY_DIR"
+    capture_start=$SECONDS
+    env POSTGRES_IMAGE=postgres:14 PGDATA_VOLUME=pgdata PGDATA_MOUNT=/var/lib/postgresql/data \
+        COMPOSE_PROJECT_NAME=$SOURCE_PROJECT WAIT_FOR_WORKER=0 REPORT_VIA=app scripts/capture-baseline.sh >"$PARITY_DIR/pg14.md"
+    env POSTGRES_IMAGE=postgres:18 PGDATA_VOLUME=pgdata18 PGDATA_MOUNT=/var/lib/postgresql \
+        COMPOSE_PROJECT_NAME=$TARGET_PROJECT WAIT_FOR_WORKER=0 REPORT_VIA=app scripts/capture-baseline.sh >"$PARITY_DIR/pg18.md"
+    capture_seconds=$((SECONDS - capture_start))
+    for section in "Row counts" "Per-table checksums" "Identity sequences"; do
+        src=$(awk -v s="### $section" 'index($0, s) == 1 { on = 1; next } /^### / { on = 0 } on' "$PARITY_DIR/pg14.md")
+        dst=$(awk -v s="### $section" 'index($0, s) == 1 { on = 1; next } /^### / { on = 0 } on' "$PARITY_DIR/pg18.md")
+        if [ "$src" = "$dst" ]; then echo "$section: identical"; else echo "$section: DIFFERS"; fi
+        if [ "$section" != "Identity sequences" ] && [ "$src" != "$dst" ]; then
+            diff <(echo "$src") <(echo "$dst") >&2 || true
+            echo "error: $section differ between the 14 and 18 captures; writers not started on 18" >&2
+            exit 1
+        fi
+    done
+    src_report=$(grep -E '^(result groups per call|result checksum):' "$PARITY_DIR/pg14.md")
+    dst_report=$(grep -E '^(result groups per call|result checksum):' "$PARITY_DIR/pg18.md")
+    echo "sales report 14: $(echo $src_report)"
+    echo "sales report 18: $(echo $dst_report)"
+    [ "$src_report" = "$dst_report" ] || { echo "error: sales report results differ; writers not started on 18" >&2; exit 1; }
+    report_stats="SELECT calls, rows, round(mean_exec_time::numeric, 3), shared_blks_hit, shared_blks_read,
+                         round(blk_read_time::numeric, 3), round(blk_write_time::numeric, 3)
+                  FROM ($(sed 's/;[[:space:]]*$//' db/report-baseline.sql)) s LIMIT 1"
+    paste -d'|' <("${PSQL14[@]}" -At -c "$report_stats" | tr '|' '\n') <("${PSQL18[@]}" -At -c "$report_stats" | tr '|' '\n') \
+        | awk -F'|' 'BEGIN { split("calls rows mean_exec_time_ms shared_blks_hit shared_blks_read blk_read_time_ms blk_write_time_ms", n, " ")
+                             printf "%-18s %14s %14s %9s\n", "metric", "14", "18", "18 vs 14" }
+                     { d = ($1 == 0) ? (($2 == 0) ? "0%" : "+inf") : sprintf("%+.1f%%", ($2 - $1) * 100 / $1)
+                       flag = (NR > 2 && $2 + 0 > $1 + 0) ? "REGRESSION" : ""
+                       printf "%-18s %14s %14s %9s %s\n", n[NR], $1, $2, d, flag }'
+    echo "parity capture took ${capture_seconds}s (inside the write freeze)"
+fi
+
 printf '\n== %s ==\n' "Start api/worker on 18"
 [ "$("${PSQL18[@]}" -Atc "SELECT count(*) FROM pg_subscription")" = 0 ] \
     || { echo "error: a subscription still exists on 18; not starting writers there" >&2; exit 1; }
@@ -132,8 +198,10 @@ echo "$TARGET_API/health: ${health:-unreachable}"
 printf '\n== %s ==\n' "First insert on 18"
 expected=$("${PSQL18[@]}" -Atc "SELECT max(id) + 1 FROM orders")
 product=$("${PSQL18[@]}" -Atc "SELECT min(id) FROM products")
+audit_max=$("${PSQL18[@]}" -Atc "SELECT max(id) FROM order_audit")
 order=$(curl -fsS -X POST "$TARGET_API/orders" -H 'Content-Type: application/json' \
     -d "{\"customer_email\":\"customer1@example.test\",\"items\":[{\"product_id\":$product,\"quantity\":1}]}")
+freeze_end=$(date +%s.%N)
 echo "POST /orders -> $order (expected id $expected)"
 order_id=$(sed -E 's/.*"id":([0-9]+).*/\1/' <<<"$order")
 [ "$order_id" = "$expected" ] || { echo "error: first order on 18 got id $order_id, expected $expected" >&2; exit 1; }
@@ -145,6 +213,25 @@ done
 "${PSQL18[@]}" -c "SELECT id, status, processed_at FROM orders WHERE id = $order_id" \
                -c "SELECT id AS audit_row_id, order_id, event FROM order_audit WHERE order_id = $order_id ORDER BY id"
 [ "$status" = processed ] || { echo "error: the worker on 18 did not process order $order_id" >&2; exit 1; }
+[ "$("${PSQL18[@]}" -Atc "SELECT count(*) FROM order_audit WHERE order_id = $order_id AND id > $audit_max")" = 2 ] \
+    || { echo "error: order_audit rows for order $order_id did not get ids above the copied max $audit_max" >&2; exit 1; }
+echo "order_audit ids for order $order_id are above the copied max ($audit_max)"
+
+printf '\n== %s ==\n' "Write freeze"
+awk -v s="$freeze_start" -v e="$freeze_end" -v c="$capture_seconds" 'BEGIN {
+    printf "writes stopped on 14 -> first write on 18: %.1f s\n", e - s
+    if (c > 0) printf "of which parity capture: %d s; without it: %.1f s\n", c, e - s - c }'
+
+printf '\n== %s ==\n' "Product search parity (same SQL as GET /products)"
+src_search=$("${PSQL14[@]}" -At -c "$SEARCH_SQL")
+dst_search=$("${PSQL18[@]}" -At -c "$SEARCH_SQL")
+paste -d'|' <(echo "$src_search") <(echo "$dst_search" | cut -d'|' -f2) \
+    | awk -F'|' '{ printf "%-20s 14: %-40s 18: %-40s %s\n", $1, $2, $3, ($2 == $3 ? "same" : "DIFFERS") }'
+[ "$src_search" = "$dst_search" ] || { echo "error: product search results differ between 14 and 18" >&2; exit 1; }
+api_ids=$(curl -fsS -G --data-urlencode "q=${SEARCH_TERMS[0]}" "$TARGET_API/products" | python3 -c 'import json,sys; print(" ".join(str(p["id"]) for p in json.load(sys.stdin)))')
+sql_ids=$(echo "$src_search" | head -1 | cut -d'|' -f2 | tr ' ' '\n' | cut -d: -f1 | paste -sd' ')
+echo "GET /products?q=${SEARCH_TERMS[0]} on 18: [$api_ids]; 14 SQL: [$sql_ids]"
+[ "$api_ids" = "$sql_ids" ] || { echo "error: the 18 API search differs from 14" >&2; exit 1; }
 
 printf '\n== %s ==\n' "Check audit events on 18 after cutover"
 pending=$("${PSQL18[@]}" -Atc "SELECT count(*) FROM orders WHERE status = 'pending'")

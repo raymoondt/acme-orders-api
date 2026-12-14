@@ -13,7 +13,7 @@ This runbook is the order of operations. What each script checks, and why, is in
 | [`scripts/pg18-rollback.sh`](../scripts/pg18-rollback.sh) | Rollback after cutover: writers back on the 14 volume |
 | [`scripts/capture-baseline.sh`](../scripts/capture-baseline.sh) | Precondition 2 and the parity capture at the freeze |
 
-Names, projects and ports are in [`scripts/pg18-env.sh`](../scripts/pg18-env.sh): source `acme-pg14` (volume `acme-pg14_pgdata`, API :8000), target `acme-pg18` (volume `acme-pg18_pgdata18`, API :8001). Outside Compose, "writers on 14/18" means where the API and worker `DATABASE_URL` points.
+Names, projects and ports are in [`scripts/pg18-env.sh`](../scripts/pg18-env.sh): source `acme-pg14` (volume `acme-pg14_pgdata`, API :8000), target `acme-pg18` (volume `acme-pg18_pgdata18`, API :8001). Outside Compose, "writers on 14/18" means where the API and worker `DATABASE_URL` points. If the 14 stack runs in another Compose project (for example the default project `acme-orders-api`, volume `acme-orders-api_pgdata`), export `SOURCE_PROJECT=<project>` for every script and use `-p <project>` in the 14 commands below; the s5.1 cutover ran this way.
 
 ## Preconditions
 
@@ -63,14 +63,20 @@ Go/no-go before step 4: step 3 shows all five tables `r` and the slot `orders_su
 | | Measured | Notes |
 | --- | --- | --- |
 | Rehearsal ([pg18-rehearsal.md](pg18-rehearsal.md)), forward only | **21.1 s** (14 writers stopped → first write on 18) | 5 s parity capture; 16.1 s without it |
-| This rehearsal, with reverse replication | 24.4 s | 6 s parity capture, 2 s reverse setup; 18.4 s without the capture |
-| Rollback (18 writers stopped → first write on 14) | 16.5 s | |
+| Rehearsal with reverse replication | 24.4 s | 6 s parity capture, 2 s reverse setup; 18.4 s without the capture |
+| Rollback, rehearsal (18 writers stopped → first write on 14) | 16.5 s | |
+| **Cutover run (s5.1)**, with reverse replication, worker SIGTERM fix | **15.5 s** | 6 s parity capture, 2 s reverse setup; **9.5 s** without the capture. api/worker exit 0 in under 1 s of `stop`; lag was 0 on the first check |
 
-About 10 s of each freeze is `docker compose stop` waiting for the worker, which ignores SIGTERM and is killed (exit 137) at the timeout. The worker-shutdown fix (SIGTERM handling in `app/worker.py`, tracked separately) is expected to cut about 10 s from it, i.e. roughly 11 s for the forward freeze. Re-measure after it lands. Clients get connection errors, not queued requests, during the freeze.
+In the rehearsals about 10 s of each freeze was `docker compose stop` waiting for the worker, which ignored SIGTERM and was killed (exit 137) at the timeout. With the SIGTERM handling in `app/worker.py` (UNT203-17) api and worker exit 0 within a second, and the measured cutover freeze is 15.5 s, of which 6 s is the optional `PARITY_DIR` capture and 2 s the reverse replication setup. Clients get connection errors, not queued requests, during the freeze.
 
 ### Report performance
 
-> **Placeholder — outcome pending.** The rehearsal measured the sales report's mean execution time 57.5% higher on 18 (10.517 ms vs 6.678 ms, [pg18-rehearsal.md](pg18-rehearsal.md#flags-for-review)). This is under investigation separately. Record the outcome here (cause, fix or accepted delta, and whether it gates the production cutover) before scheduling the cutover.
+**Outcome: explained, fixed, and not a cutover gate** ([pg18-perf.md](pg18-perf.md)). The rehearsal measured the sales report's mean execution time 57.5% higher on 18 (10.517 ms vs 6.678 ms, [pg18-rehearsal.md](pg18-rehearsal.md#flags-for-review)).
+
+- **Cause:** a planner change in PostgreSQL 16+ (presorted aggregates). For `count(DISTINCT o.id) ... GROUP BY c.region, p.sku`, 18 sorts the whole join by `(c.region, p.sku, o.id)`; 14 sorts by `(c.region, p.sku)` only. Not I/O, JIT or connections; the plans are otherwise identical.
+- **Fix:** `count(DISTINCT o.id)` → `count(*)` in `app/reporting.py` (equal results because `order_items` has `PRIMARY KEY (order_id, product_id)` and `products.sku` is `UNIQUE`; report checksum identical before and after, on both versions). The planner then uses a `HashAggregate`.
+- **Result:** 18 is about 9% faster than 14 after the fix (median exec 2.689 vs 2.986 ms over 3 × 50 calls, fresh connection per call), versus 64–68% slower before it.
+- **Cutover run (s5.1):** at the write freeze, on identical data (2,670 orders, 45-day window, 5 warm-up calls), mean exec 4.471 ms on 18 vs 7.271 ms on 14 (−38.5%), shared buffer hits 415 vs 495; result checksum `e87c170cd61cabac0657a7c5425e7e10` on both. No `REGRESSION` rows.
 
 ## Verification checklist
 

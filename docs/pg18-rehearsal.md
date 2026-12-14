@@ -37,8 +37,9 @@ Plan step s4.2. A fresh, seeded 14 stack was upgraded to a fresh 18 stack with t
 
 ## Flags for review
 
-- **Sales report mean execution time is 57.5% higher on 18** (10.517 ms vs 6.678 ms) on identical data, with 12% fewer buffer hits. This is one 5-call sample per side on a shared VM. Not explained here; it needs a repeated measurement (and plans compared) before the production cutover.
+- **Sales report mean execution time is 57.5% higher on 18** (10.517 ms vs 6.678 ms) on identical data, with 12% fewer buffer hits. This is one 5-call sample per side on a shared VM. Not explained here; it needs a repeated measurement (and plans compared) before the production cutover. Follow-up: explained (a planner change in 16+) and fixed by a query rewrite in `docs/pg18-perf.md`.
 - **The write freeze is 21.1 s.** 10 s of it is `docker compose stop` waiting for the 14 worker, which ignores SIGTERM and is killed (exit 137) at the timeout (stop issued 08:57:02.556, api/worker gone 08:57:12). The parity capture adds 5 s. Lag drained in about 2 s.
+  - Since the worker handles SIGTERM (UNT203-17), the same cutover run locally freezes writes for **13.9 s** (6.9 s without the 7 s parity capture): api/worker exit 0 within 1 s of `stop` (09:08:32.653 → 09:08:33).
 - The API load got `Connection refused`/reset from 08:57:02.800, i.e. clients see errors (not queued requests) during the freeze.
 
 ## Starting state vs `docs/pg18-baseline.md`

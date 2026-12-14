@@ -53,11 +53,13 @@ psql_admin -c "SELECT current_setting('server_version') AS server_version,
            -c "SELECT version()" | section "Server version"
 
 psql_admin <<'SQL' | section "Row counts"
-SELECT 'customers' AS table_name, count(*) AS row_count FROM customers
-UNION ALL SELECT 'products', count(*) FROM products
-UNION ALL SELECT 'orders', count(*) FROM orders
-UNION ALL SELECT 'order_items', count(*) FROM order_items
-UNION ALL SELECT 'order_audit', count(*) FROM order_audit;
+SELECT table_name, row_count FROM (
+    SELECT 1 AS ord, 'customers' AS table_name, count(*) AS row_count FROM customers
+    UNION ALL SELECT 2, 'products', count(*) FROM products
+    UNION ALL SELECT 3, 'orders', count(*) FROM orders
+    UNION ALL SELECT 4, 'order_items', count(*) FROM order_items
+    UNION ALL SELECT 5, 'order_audit', count(*) FROM order_audit
+) t ORDER BY ord;
 SELECT status, count(*) FROM orders GROUP BY status ORDER BY status;
 SELECT event, count(*) FROM order_audit GROUP BY event ORDER BY event;
 SQL
@@ -68,11 +70,14 @@ SET TimeZone = 'UTC';
 SET DateStyle = 'ISO, YMD';
 SET IntervalStyle = 'postgres';
 SET extra_float_digits = 1;
-SELECT 'customers' AS table_name, md5(string_agg(t::text, ',' ORDER BY id)) AS checksum FROM customers t
-UNION ALL SELECT 'products', md5(string_agg(t::text, ',' ORDER BY id)) FROM products t
-UNION ALL SELECT 'orders', md5(string_agg(t::text, ',' ORDER BY id)) FROM orders t
-UNION ALL SELECT 'order_items', md5(string_agg(t::text, ',' ORDER BY order_id, product_id)) FROM order_items t
-UNION ALL SELECT 'order_audit', md5(string_agg(t::text, ',' ORDER BY order_id, event, recorded_at)) FROM order_audit t;
+-- Fixed output order: the UNION ALL branches may run in parallel and return in any order.
+SELECT table_name, checksum FROM (
+    SELECT 1 AS ord, 'customers' AS table_name, md5(string_agg(t::text, ',' ORDER BY id)) AS checksum FROM customers t
+    UNION ALL SELECT 2, 'products', md5(string_agg(t::text, ',' ORDER BY id)) FROM products t
+    UNION ALL SELECT 3, 'orders', md5(string_agg(t::text, ',' ORDER BY id)) FROM orders t
+    UNION ALL SELECT 4, 'order_items', md5(string_agg(t::text, ',' ORDER BY order_id, product_id)) FROM order_items t
+    UNION ALL SELECT 5, 'order_audit', md5(string_agg(t::text, ',' ORDER BY order_id, event, recorded_at)) FROM order_audit t
+) c ORDER BY ord;
 SQL
 
 # Read from pg_sequences rather than nextval() so the capture consumes nothing.

@@ -11,7 +11,7 @@ Plan step s4.2. A fresh, seeded 14 stack was upgraded to a fresh 18 stack with t
 | Checksum `products` | `d475a5226496af43815830bd1ecbb530` | `d475a5226496af43815830bd1ecbb530` | identical |
 | Checksum `orders` | `3ecec04ed283c70570dc3721e43bcc7c` | `3ecec04ed283c70570dc3721e43bcc7c` | identical |
 | Checksum `order_items` | `6141cea7baac8a47b8245af4069df1cb` | `6141cea7baac8a47b8245af4069df1cb` | identical |
-| Checksum `order_audit` | `65aef8d8b1d1ee858aa478853344a18c` | `65aef8d8b1d1ee858aa478853344a18c` | identical |
+| Checksum `order_audit` (cutover gate orders by `id`; the capture script orders by `order_id, event, recorded_at` like the baseline) | `65aef8d8b1d1ee858aa478853344a18c` / capture `cbc293acd2f46a40ebe3095726173a7b` | `65aef8d8b1d1ee858aa478853344a18c` / capture `cbc293acd2f46a40ebe3095726173a7b` | identical |
 | Audit invariants (duplicate created/processed, status vs events) | 0 violations | 0 violations | pass |
 | Replication lag before cutover | `lag_bytes=0` at 08:57:14.260 | | pass |
 | Identity sequences next value vs copied max id (customers / products / orders / order_audit) | 121/120, 7/6, 2526/2525, 5051/5050 | 121/120, 7/6, 2526/2525, 5051/5050 (after resync; unset before) | ahead on 18 |

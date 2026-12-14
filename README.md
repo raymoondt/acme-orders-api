@@ -47,6 +47,10 @@ docker compose exec -T db psql -U postgres -d orders -v ON_ERROR_STOP=1 < db/rep
 
 Record the seed size, report window, row count, mean execution time, and buffer counters before comparing against the upgraded system. Use the same data and warm-up calls after the upgrade.
 
+## Upgrade a 14 stack by logical replication
+
+`scripts/pg18-replicate-setup.sh` replicates a running 14 stack (Compose project `acme-pg14`) into a fresh 18 stack (`acme-pg18`, API on port 8001). `scripts/pg18-cutover.sh` then moves writes to 18. See [docs/pg18-logical-replication.md](docs/pg18-logical-replication.md) for the steps, checks and rollback.
+
 ## CI and rehearsal
 
 ```sh
